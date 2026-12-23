@@ -1,3 +1,6 @@
+> [!NOTE]
+> **This is a modified (unofficial) version of the [Div-Linuwu-Sense](https://github.com/PXDiv/Div-Linuwu-Sense) driver by PXDiv, with support for the Acer Nitro V 16 AI (ANV16-42) on the [`anv16-42-support`](https://github.com/iky-tg/Div-Linuwu-Sense/tree/anv16-42-support) branch.** It is not supported by its author; it comes ready to install in the [releases of my DAMX fork](https://github.com/iky-tg/Div-Acer-Manager-Max/releases), where problems should be reported.
+
 # Unofficial Linux Kernel Module for Acer Gaming RGB Keyboard Backlight and Turbo Mode (Acer Predator , Nitro)
 The code base is still in its early stages, as I’ve just started working on developing this kernel module. It's a bit messy at the moment, but I’m hopeful that, with your help, we can collaborate to improve its structure and make it more organized over time.
 
