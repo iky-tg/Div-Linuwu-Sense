@@ -462,6 +462,7 @@ struct quirk_entry
     u8 gpu_fans;
     u8 predator_v4;
     u8 nitro_v4;
+    u8 kb_brightness;
     u8 nitro_sense;
     u8 four_zone_kb;
     u8 back_logo; /* back lid logo/lightbar present */
@@ -605,6 +606,7 @@ static struct quirk_entry quirk_acer_nitro_v4 = {
 static struct quirk_entry quirk_acer_nitro_anv16_42 = {
     .nitro_v4 = 1,
     .hid_mode_key = 1,
+    .kb_brightness = 1,
 };
 
 static struct quirk_entry quirk_acer_nitro_an517_54 = {
@@ -3891,6 +3893,14 @@ static ssize_t predator_lcd_override_store(struct device *dev, struct device_att
  * BACKLIGHT 30 SEC TIMEOUT
  */
 
+/* The timeout and the keyboard brightness share one firmware value: serialize their updates */
+static DEFINE_MUTEX(kb_backlight_lock);
+
+/* Fields of that value */
+#define KB_BRIGHTNESS_MASK GENMASK_ULL(39, 32)
+#define KB_TIMEOUT_MASK GENMASK_ULL(47, 40) /* seconds: 30 when enabled, else 0 */
+#define KB_BACKLIGHT_MASK (KB_BRIGHTNESS_MASK | KB_TIMEOUT_MASK)
+
 static ssize_t predator_backlight_timeout_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
     acpi_status status;
@@ -3902,35 +3912,70 @@ static ssize_t predator_backlight_timeout_show(struct device *dev, struct device
         return -ENODEV;
     }
     pr_info("backlight_timeout get status: %llu\n", result);
-    /* bits 40-47: timeout (0x1E when enabled), bits 32-39: current keyboard brightness */
-    return sprintf(buf, "%d\n", (result >> 40) & 0xFF ? 1 : 0);
+    return sprintf(buf, "%d\n", FIELD_GET(KB_TIMEOUT_MASK, result) ? 1 : 0);
+}
+
+/* Replace the bits of mask in the keyboard backlight value, and keep the others */
+static int kb_backlight_update(u64 mask, u64 bits)
+{
+    acpi_status status;
+    u64 result;
+
+    mutex_lock(&kb_backlight_lock);
+    status = WMI_apgeaction_execute_u64(ACER_WMID_GET_FUNCTION, 0x88401, &result);
+    if (ACPI_SUCCESS(status))
+        status = WMI_apgeaction_execute_u64(ACER_WMID_SET_FUNCTION,
+                                            0x88402 | (result & KB_BACKLIGHT_MASK & ~mask) | bits, &result);
+    mutex_unlock(&kb_backlight_lock);
+    if (ACPI_FAILURE(status))
+    {
+        pr_err("Error setting the keyboard backlight: %s\n", acpi_format_exception(status));
+        return -ENODEV;
+    }
+    pr_info("keyboard backlight set status: %llu\n", result);
+    return 0;
 }
 
 static ssize_t predator_backlight_timeout_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
 {
-    acpi_status status;
-    u64 result;
+    int err;
     u8 val;
     if (sscanf(buf, "%hhd", &val) != 1)
         return -EINVAL;
     if ((val != 0) && (val != 1))
         return -EINVAL;
-    pr_info("bascklight_timeout set value: %d\n", val);
-    /* Keep the current keyboard brightness (bits 32-39), or the keyboard turns off */
+    pr_info("backlight_timeout set value: %d\n", val);
+    err = kb_backlight_update(KB_TIMEOUT_MASK, val == 1 ? FIELD_PREP(KB_TIMEOUT_MASK, 30) : 0);
+    return err ? err : count;
+}
+
+/*
+ * Keyboard brightness, 0 (off) to 100. The Fn keys move it by steps of 25.
+ */
+static ssize_t keyboard_brightness_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    acpi_status status;
+    u64 result;
     status = WMI_apgeaction_execute_u64(ACER_WMID_GET_FUNCTION, 0x88401, &result);
     if (ACPI_FAILURE(status))
     {
-        pr_err("Error getting backlight_timeout status: %s\n", acpi_format_exception(status));
+        pr_err("Error getting the keyboard brightness: %s\n", acpi_format_exception(status));
         return -ENODEV;
     }
-    status = WMI_apgeaction_execute_u64(ACER_WMID_SET_FUNCTION, (val == 1 ? 0x1E0000088402 : 0x88402) | (result & 0xFF00000000), &result);
-    if (ACPI_FAILURE(status))
-    {
-        pr_err("Error setting backlight_timeout status: %s\n", acpi_format_exception(status));
-        return -ENODEV;
-    }
-    pr_info("backlight_timeout set status: %llu\n", result);
-    return count;
+    return sysfs_emit(buf, "%llu\n", FIELD_GET(KB_BRIGHTNESS_MASK, result));
+}
+
+static ssize_t keyboard_brightness_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+    int err;
+    u8 val;
+    err = kstrtou8(buf, 10, &val);
+    if (err)
+        return err;
+    if (val > 100)
+        return -EINVAL;
+    err = kb_backlight_update(KB_BRIGHTNESS_MASK, FIELD_PREP(KB_BRIGHTNESS_MASK, val));
+    return err ? err : count;
 }
 
 /*
@@ -3981,6 +4026,7 @@ static struct device_attribute battery_calibration = __ATTR(battery_calibration,
 static struct device_attribute battery_limiter = __ATTR(battery_limiter, 0644, predator_battery_limit_show, predator_battery_limit_store);
 static struct device_attribute fan_speed = __ATTR(fan_speed, 0644, predator_fan_speed_show, predator_fan_speed_store);
 static struct device_attribute lcd_override = __ATTR(lcd_override, 0644, predator_lcd_override_show, predator_lcd_override_store);
+static struct device_attribute keyboard_brightness = __ATTR_RW(keyboard_brightness);
 static struct attribute *predator_sense_attrs[] = {
     &dev_attr_version.attr,
     &lcd_override.attr,
@@ -3995,8 +4041,28 @@ static struct attribute *predator_sense_attrs[] = {
 static struct attribute_group preadtor_sense_attr_group = {
     .name = "predator_sense", .attrs = predator_sense_attrs};
 
+static struct attribute *nitro_sense_v4_attrs[] = {
+    &dev_attr_version.attr,
+    &lcd_override.attr,
+    &fan_speed.attr,
+    &battery_limiter.attr,
+    &battery_calibration.attr,
+    &usb_charging.attr,
+    &backlight_timeout.attr,
+    &keyboard_brightness.attr,
+    &boot_animation_sound.attr,
+    NULL};
+
+/* Only show the keyboard brightness on models where it is known to work */
+static umode_t nitro_sense_v4_attr_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+    if (attr == &keyboard_brightness.attr && !quirks->kb_brightness)
+        return 0;
+    return attr->mode;
+}
+
 static struct attribute_group nitro_sense_v4_attr_group = {
-    .name = "nitro_sense", .attrs = predator_sense_attrs};
+    .name = "nitro_sense", .attrs = nitro_sense_v4_attrs, .is_visible = nitro_sense_v4_attr_visible};
 /* nitro sense attributes */
 static struct attribute *nitro_sense_attrs[] = {
     &dev_attr_version.attr,
