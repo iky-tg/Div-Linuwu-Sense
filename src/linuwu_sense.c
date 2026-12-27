@@ -1965,6 +1965,9 @@ static void WMID_gaming_set_fan_mode(u8 fan_mode)
     WMID_gaming_set_u64(gpu_fan_config2 | gpu_fan_config1 << 16, ACER_CAP_TURBO_FAN);
 }
 
+static void kb_backlight_keep_off_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(kb_backlight_keep_off_work, kb_backlight_keep_off_work_fn);
+
 static int WMID_gaming_set_misc_setting(enum acer_wmi_gaming_misc_setting setting, u8 value)
 {
     acpi_status status;
@@ -1981,6 +1984,9 @@ static int WMID_gaming_set_misc_setting(enum acer_wmi_gaming_misc_setting settin
     /* The return status must be zero for the operation to have succeeded */
     if (FIELD_GET(ACER_GAMING_MISC_SETTING_STATUS_MASK, result))
         return -EIO;
+
+    if (setting == ACER_WMID_MISC_SETTING_PLATFORM_PROFILE && quirks->kb_brightness)
+        mod_delayed_work(system_wq, &kb_backlight_keep_off_work, msecs_to_jiffies(1000));
 
     return 0;
 }
@@ -3915,18 +3921,16 @@ static ssize_t predator_backlight_timeout_show(struct device *dev, struct device
     return sprintf(buf, "%d\n", FIELD_GET(KB_TIMEOUT_MASK, result) ? 1 : 0);
 }
 
-/* Replace the bits of mask in the keyboard backlight value, and keep the others */
-static int kb_backlight_update(u64 mask, u64 bits)
+/* Replace the bits of mask in the keyboard backlight value, and keep the others. Needs kb_backlight_lock. */
+static int kb_backlight_update_locked(u64 mask, u64 bits)
 {
     acpi_status status;
     u64 result;
 
-    mutex_lock(&kb_backlight_lock);
     status = WMI_apgeaction_execute_u64(ACER_WMID_GET_FUNCTION, 0x88401, &result);
     if (ACPI_SUCCESS(status))
         status = WMI_apgeaction_execute_u64(ACER_WMID_SET_FUNCTION,
                                             0x88402 | (result & KB_BACKLIGHT_MASK & ~mask) | bits, &result);
-    mutex_unlock(&kb_backlight_lock);
     if (ACPI_FAILURE(status))
     {
         pr_err("Error setting the keyboard backlight: %s\n", acpi_format_exception(status));
@@ -3934,6 +3938,55 @@ static int kb_backlight_update(u64 mask, u64 bits)
     }
     pr_info("keyboard backlight set status: %llu\n", result);
     return 0;
+}
+
+static int kb_backlight_update(u64 mask, u64 bits)
+{
+    int err;
+
+    mutex_lock(&kb_backlight_lock);
+    err = kb_backlight_update_locked(mask, bits);
+    mutex_unlock(&kb_backlight_lock);
+    return err;
+}
+
+static int kb_brightness_get(u8 *brightness)
+{
+    acpi_status status;
+    u64 result;
+
+    status = WMI_apgeaction_execute_u64(ACER_WMID_GET_FUNCTION, 0x88401, &result);
+    if (ACPI_FAILURE(status))
+    {
+        pr_err("Error getting the keyboard brightness: %s\n", acpi_format_exception(status));
+        return -ENODEV;
+    }
+    *brightness = FIELD_GET(KB_BRIGHTNESS_MASK, result);
+    return 0;
+}
+
+/*
+ * On the ANV16-42, changing the thermal profile lights the keyboard even when its brightness is 0, and the firmware
+ * still reports 0. Writing 0 again does nothing then: it takes another value first. 1 is the dimmest one, and the Fn
+ * keys never set it.
+ */
+#define KB_BRIGHTNESS_PULSE 1
+
+static void kb_backlight_keep_off_work_fn(struct work_struct *work)
+{
+    u8 before, during = 0;
+
+    mutex_lock(&kb_backlight_lock);
+    if (kb_brightness_get(&before) || before > KB_BRIGHTNESS_PULSE)
+        goto unlock;
+    kb_backlight_update_locked(KB_BRIGHTNESS_MASK, FIELD_PREP(KB_BRIGHTNESS_MASK, KB_BRIGHTNESS_PULSE));
+    msleep(300);
+    kb_brightness_get(&during);
+    /* Always, whatever the firmware reports: it is not reliable here, and the keyboard would stay dimly lit */
+    kb_backlight_update_locked(KB_BRIGHTNESS_MASK, 0);
+    pr_info("keyboard kept off after a profile change (brightness read: %u, then %u)\n", before, during);
+unlock:
+    mutex_unlock(&kb_backlight_lock);
 }
 
 static ssize_t predator_backlight_timeout_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
@@ -3954,15 +4007,13 @@ static ssize_t predator_backlight_timeout_store(struct device *dev, struct devic
  */
 static ssize_t keyboard_brightness_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-    acpi_status status;
-    u64 result;
-    status = WMI_apgeaction_execute_u64(ACER_WMID_GET_FUNCTION, 0x88401, &result);
-    if (ACPI_FAILURE(status))
-    {
-        pr_err("Error getting the keyboard brightness: %s\n", acpi_format_exception(status));
-        return -ENODEV;
-    }
-    return sysfs_emit(buf, "%llu\n", FIELD_GET(KB_BRIGHTNESS_MASK, result));
+    u8 brightness;
+    int err;
+
+    mutex_lock(&kb_backlight_lock); /* not in the middle of kb_backlight_keep_off_work_fn */
+    err = kb_brightness_get(&brightness);
+    mutex_unlock(&kb_backlight_lock);
+    return err ? err : sysfs_emit(buf, "%u\n", brightness);
 }
 
 static ssize_t keyboard_brightness_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
@@ -5389,6 +5440,7 @@ error_device_add:
     platform_device_put(acer_platform_device);
 error_device_alloc:
     platform_driver_unregister(&acer_platform_driver);
+    cancel_delayed_work_sync(&kb_backlight_keep_off_work);
 error_platform_register:
     if (wmi_has_guid(ACERWMID_EVENT_GUID))
         acer_wmi_input_destroy();
@@ -5412,6 +5464,7 @@ static void __exit acer_wmi_exit(void)
     remove_debugfs();
     platform_device_unregister(acer_platform_device);
     platform_driver_unregister(&acer_platform_driver);
+    cancel_delayed_work_sync(&kb_backlight_keep_off_work);
 
     pr_info("Acer Laptop WMI Extras unloaded\n");
 }
