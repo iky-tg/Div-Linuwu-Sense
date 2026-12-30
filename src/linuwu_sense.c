@@ -3024,9 +3024,15 @@ static void acer_wmi_notify(union acpi_object *obj, void *context)
     case WMID_CALIBRATION_EVENT:
         if (has_cap(ACER_CAP_PREDATOR_SENSE))
         {
-            if (battery_health_set(CALIBRATION_MODE, return_value.key_num) != AE_OK)
+            /*
+             * The firmware sends this event once, when the calibration ends.
+             * On the ANV16-42 key_num is then 1: writing it back would turn
+             * the calibration on again.
+             */
+            pr_info("battery calibration ended (%d)\n", return_value.key_num);
+            if (battery_health_set(CALIBRATION_MODE, 0) != AE_OK)
             {
-                pr_err("Error changing calibration state\n");
+                pr_err("Error stopping the calibration\n");
             }
         }
         break;
