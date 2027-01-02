@@ -2519,6 +2519,13 @@ static acpi_status acer_predator_state_restore(int value);
 
 static acpi_status battery_health_set(u8 function, u8 function_status);
 
+/*
+ * Set from the start of a battery calibration to its end event. The firmware
+ * of the ANV16-42 reports 0 as soon as the battery is recharging, long before
+ * the calibration ends.
+ */
+static bool calibration_running;
+
 static const struct platform_profile_ops acer_predator_v4_platform_profile_ops = {
     .probe = acer_predator_v4_platform_profile_probe,
     .profile_get = acer_predator_v4_platform_profile_get,
@@ -3030,6 +3037,7 @@ static void acer_wmi_notify(union acpi_object *obj, void *context)
              * the calibration on again.
              */
             pr_info("battery calibration ended (%d)\n", return_value.key_num);
+            WRITE_ONCE(calibration_running, false);
             if (battery_health_set(CALIBRATION_MODE, 0) != AE_OK)
             {
                 pr_err("Error stopping the calibration\n");
@@ -3489,7 +3497,7 @@ static ssize_t predator_battery_calibration_show(struct device *dev,
     if (ACPI_FAILURE(status))
         return -ENODEV;
 
-    return sprintf(buf, "%d\n", enabled);
+    return sprintf(buf, "%d\n", READ_ONCE(calibration_running) ? 1 : enabled);
 }
 
 static ssize_t preadtor_battery_calibration_store(struct device *dev,
@@ -3505,6 +3513,8 @@ static ssize_t preadtor_battery_calibration_store(struct device *dev,
 
     if (battery_health_set(CALIBRATION_MODE, val) != AE_OK)
         return -ENODEV;
+
+    WRITE_ONCE(calibration_running, val);
 
     return count;
 }
